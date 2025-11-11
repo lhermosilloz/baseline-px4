@@ -1,14 +1,14 @@
 import socket
-import time
-import json
-import threading
-from datetime import datetime
-import subprocess
 import csv
 import os
 import paramiko
 import pandas as pd
 import re
+import requests
+from bs4 import BeautifulSoup
+from flask import Flask, redirect, url_for, request, render_template
+
+app = Flask(__name__)
 
 class Reader:
     def __init__(self):
@@ -26,7 +26,7 @@ class Reader:
         csv_path = os.path.join(curr_dir, "csv", f"{d_id}-px4-params.csv")
 
         if not os.path.exists(csv_path):
-            print(f"CSV file for drone {d_id} does not exist at {csv_path}.")
+            print(f"CSV file for {d_id} does not exist at {csv_path}.")
             return
 
         # Get the dataframe
@@ -76,10 +76,11 @@ class Reader:
                 continue
             if all_df[col].nunique(dropna=True) > 1:
                 conflicting_params.append(col)
-        print("Conflicting Parameters Across Drones:")
+        print("\nConflicting Parameters Across Drones:")
         for param in conflicting_params:
-            print(param)
-
+            print(param, f"-> https://docs.px4.io/main/en/advanced_config/parameter_reference#{param}")
+            # Print the values for each drone for this param
+            print(all_df[["drone_id", param]].dropna())
 
 class Parser:
     def __init__(self, d_id: str, ip: str, w_dir: str):
@@ -94,10 +95,24 @@ class Parser:
         ssh = paramiko.SSHClient()
         ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
 
+        csv_path = os.path.join(self.working_dir, "csv")
+        if not os.path.exists(csv_path):
+            os.makedirs(csv_path)
+        os.chdir(csv_path)
+
+        out = f"{self.drone_id}-px4-params.csv"
+        full_path = f"{csv_path}/{out}"
+
+        if os.path.exists(full_path):
+            ssh.close()
+            os.chdir(self.working_dir)
+            return True
+
         try:
             ssh.connect(self.local_static_ip, username="root", password="root", timeout=5, banner_timeout=5, auth_timeout=5)
         except socket.timeout:
             ssh.close()
+            os.chdir(self.working_dir)
             return False
         stdin, stdout, stderr = ssh.exec_command("px4-param show")
 
@@ -112,12 +127,6 @@ class Parser:
         # Update the dictionary for faster lookups
         self.param_lookup = dict(self.param_list)
 
-        csv_path = os.path.join(self.working_dir, "csv")
-        if not os.path.exists(csv_path):
-            os.makedirs(csv_path)
-        os.chdir(csv_path)
-
-        out = f"{self.drone_id}-px4-params.csv"
         with open(out, "w", newline="") as csvfile:
             w = csv.writer(csvfile)
             w.writerow(["name", "value"])
@@ -149,15 +158,15 @@ def main():
         ['drone_G', '10.223.0.107', False]
     ]
 
-    # for i in range(len(drone_list)):
-    #     d_id, ip, _ = drone_list[i]
-    #     drone_list[i][2] = Parser(d_id, ip, wrk_dir).state
+    for i in range(len(drone_list)):
+        d_id, ip, _ = drone_list[i]
+        drone_list[i][2] = Parser(d_id, ip, wrk_dir).state
 
     reader = Reader()
 
     # Only add params for drones that were successfully parsed
     for d_id, ip, state in drone_list:
-        # if state:
+        if state:
             reader.add_drone_params(d_id)
 
     reader.generate_baseline_csv_interactive()
@@ -165,5 +174,18 @@ def main():
     # On top of parsing, reading, this can be automated and called on the Falcon UI
     # Could later add functionality for automating esc spin tests, motor tests, etc.
 
+def scrape():
+    url = "https://docs.px4.io/main/en/advanced_config/parameter_reference"
+    response = requests.get(url)
+    soup = BeautifulSoup(response.content, 'html.parser')
+    paramDescriptions = {}
+    # Save it to a csv, so we don't need to scrap everytime
+    # Should give us all the parameter names and their descriptions to use on the flask website
+
+@app.route('/')
+def home():
+    return render_template("index.html")
+
 if __name__ == '__main__':
     main()
+    app.run()
